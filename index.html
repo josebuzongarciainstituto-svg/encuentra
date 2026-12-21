@@ -1,0 +1,390 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<title>Escáner de zona</title>
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#000000">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<link rel="manifest" href="manifest.json">
+<link rel="icon" href="icon-192.png">
+<link rel="apple-touch-icon" href="icon-192.png">
+<style>
+:root{color-scheme:dark;box-sizing:border-box}
+html,body{margin:0;height:100%;background:#000;overflow:hidden;overscroll-behavior:none;touch-action:none;-webkit-user-select:none;user-select:none;-webkit-tap-highlight-color:transparent}
+#stage{position:fixed;inset:0;background:#000;overflow:hidden}
+video{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;background:#000}
+#fx{position:absolute;inset:0;width:100%;height:100%;pointer-events:none}
+#msg{position:absolute;left:0;right:0;top:44%;padding:0 28px;text-align:center;color:#6f7782;font:15px/1.45 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;pointer-events:none}
+#setup{display:none;position:absolute;inset:0;z-index:10;background:#0b0b0d;color:#eceff4;overflow:auto;font:16px/1.4 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;touch-action:pan-y}
+#setup .box{padding:calc(env(safe-area-inset-top,0px) + 14px) 16px calc(env(safe-area-inset-bottom,0px) + 14px);max-width:520px;margin:0 auto}
+#setup h2{margin:0 0 8px;font-size:20px}
+#setup button{width:100%;min-height:48px;margin:6px 0;border:1px solid #3a3f4a;border-radius:10px;background:#1b1e25;color:#eceff4;font:600 17px system-ui,sans-serif}
+#setup button.sel{background:#2d5bd6;border-color:#8aa4ff}
+#setup p{color:#9aa3b2;font-size:14px;margin:10px 0 0}
+</style>
+</head>
+<body>
+<div id="stage">
+  <video id="cam" playsinline muted autoplay></video>
+  <canvas id="fx"></canvas>
+  <div id="msg">Toca para iniciar el escáner</div>
+  <div id="setup"><div class="box">
+    <h2>Ajustes</h2>
+    <button id="svel">Velocidad</button>
+    <button id="ssens">Sensibilidad</button>
+    <button id="sdbg">Ver detección</button>
+    <button id="sreset">Reiniciar la zona</button>
+    <button id="sclose">Cerrar</button>
+    <p><b>Preparación:</b> cuatro cartas de referencia boca arriba en las esquinas de la zona (mejor números o ases, no figuras; que sean distintas entre sí, por ejemplo dos rojas y dos negras con distinto número de figuras). Una superficie oscura o de color, no blanca. La cámara tiene que ver las cuatro esquinas todo el tiempo.</p>
+    <p><b>Reparto:</b> la primera carta que se deja dentro de la zona es la elegida. <b>Un toque</b> inicia el escaneo. <b>Pulsación larga</b> sobre una carta: la marca como elegida (corrección). <b>Deslizar:</b> reinicia. <b>Tres dedos:</b> este panel.</p>
+  </div></div>
+</div>
+<script>
+/*CV-START*/
+const CV={};
+CV.WH={v:.48,s:.28};                                   // "blanco": caras de las cartas de referencia
+CV.SENS=[{s:.56,v:.28},{s:.46,v:.22},{s:.36,v:.18}];   // rojo/azul de los dorsos
+CV.segment=function(px,gw,gh,thr){
+  const n=gw*gh, col=new Uint8Array(n), mc=new Uint8Array(n), wh=new Uint8Array(n);
+  for(let i=0;i<n;i++){
+    const r=px[i*4], g=px[i*4+1], b=px[i*4+2], mx=Math.max(r,g,b), mn=Math.min(r,g,b), dd=mx-mn;
+    if(mx>=CV.WH.v*255 && dd<=CV.WH.s*mx){ wh[i]=1; continue; }
+    if(mx<thr.v*255 || dd<thr.s*.65*mx) continue;
+    let hh; if(mx===r) hh=((g-b)/dd)%6; else if(mx===g) hh=(b-r)/dd+2; else hh=(r-g)/dd+4; hh*=60; if(hh<0) hh+=360;
+    if(hh<=14||hh>=340){ if(dd>=thr.s*mx){ col[i]=1; mc[i]=1; } }
+    else if(hh>=200&&hh<=262){ col[i]=1; mc[i]=2; }
+  }
+  return {col,mc,wh};
+};
+CV.morph=function(src,w,h,r,dil){      // dilatación/erosión con sumas acumuladas (rápida para cualquier radio)
+  const tmp=new Uint8Array(w*h), out=new Uint8Array(w*h), full=2*r+1, ob=dil?0:1, P=new Int32Array(Math.max(w,h)+1);
+  for(let y=0;y<h;y++){ P[0]=0; for(let x=0;x<w;x++) P[x+1]=P[x]+src[y*w+x];
+    for(let x=0;x<w;x++){ const a=Math.max(0,x-r), b=Math.min(w-1,x+r); const cnt=P[b+1]-P[a]+ob*(full-(b-a+1)); tmp[y*w+x]=dil?(cnt>0?1:0):(cnt===full?1:0); } }
+  for(let x=0;x<w;x++){ P[0]=0; for(let y=0;y<h;y++) P[y+1]=P[y]+tmp[y*w+x];
+    for(let y=0;y<h;y++){ const a=Math.max(0,y-r), b=Math.min(h-1,y+r); const cnt=P[b+1]-P[a]+ob*(full-(b-a+1)); out[y*w+x]=dil?(cnt>0?1:0):(cnt===full?1:0); } }
+  return out;
+};
+CV.close=(m,w,h,r)=>CV.morph(CV.morph(m,w,h,r,true),w,h,r,false);
+CV.open=(m,w,h,r)=>CV.morph(CV.morph(m,w,h,r,false),w,h,r,true);
+CV.components=function(m,w,h,minN,maxN){
+  const n=w*h, lab=new Uint8Array(n), out=[], stack=new Int32Array(n);
+  for(let s=0;s<n;s++){
+    if(!m[s]||lab[s]) continue; let sp=0; const pix=[]; stack[sp++]=s; lab[s]=1;
+    while(sp){ const p=stack[--sp]; pix.push(p); const x=p%w, y=(p/w)|0;
+      for(let dy=-1;dy<=1;dy++){ const yy=y+dy; if(yy<0||yy>=h) continue;
+        for(let dx=-1;dx<=1;dx++){ if(!dx&&!dy) continue; const xx=x+dx; if(xx<0||xx>=w) continue; const q=yy*w+xx; if(m[q]&&!lab[q]){ lab[q]=1; stack[sp++]=q; } } } }
+    if(pix.length>=minN && pix.length<=maxN) out.push(pix);
+  }
+  return out;
+};
+CV.geom=function(pix,gw,k,ox,oy){
+  const N=pix.length, X=new Float32Array(N), Y=new Float32Array(N); let sx=0,sy=0,sxx=0,syy=0,sxy=0;
+  for(let i=0;i<N;i++){ const p=pix[i], x=ox+((p%gw)+.5)*k, y=oy+(((p/gw)|0)+.5)*k; X[i]=x; Y[i]=y; sx+=x; sy+=y; sxx+=x*x; syy+=y*y; sxy+=x*y; }
+  const mx=sx/N, my=sy/N, cxx=sxx/N-mx*mx, cyy=syy/N-my*my, cxy=sxy/N-mx*my;
+  const tr=cxx+cyy, det=cxx*cyy-cxy*cxy, disc=Math.sqrt(Math.max(0,tr*tr/4-det)), l1=tr/2+disc, l2=Math.max(1e-6,tr/2-disc);
+  const al=.5*Math.atan2(2*cxy,cxx-cyy), c=Math.cos(al), s=Math.sin(al), V=new Float32Array(N), U=new Float32Array(N);
+  for(let i=0;i<N;i++){ const dx=X[i]-mx, dy=Y[i]-my; V[i]=dx*c+dy*s; U[i]=-dx*s+dy*c; }
+  V.sort(); U.sort(); const q=(a,f)=>a[Math.max(0,Math.min(N-1,Math.round(f*(N-1))))];
+  const v0=q(V,.02), v1=q(V,.98), u0=q(U,.02), u1=q(U,.98), vc=(v0+v1)/2, uc=(u0+u1)/2;
+  return {N,el:l1/l2,al,ve:(v1-v0)/.96,ue:(u1-u0)/.96,cx:mx+c*vc-s*uc,cy:my+s*vc+c*uc};
+};
+CV.normRot=r=>((r+Math.PI/2)%Math.PI+Math.PI)%Math.PI-Math.PI/2;
+CV.cardColored=g=>{ const w=Math.max(g.ue/.866,g.ve/.919/1.4); return {cx:g.cx,cy:g.cy,w,h:w*1.4,rot:CV.normRot(g.al-Math.PI/2),N:g.N}; };
+CV.cardWhite=g=>{ const w=Math.max(g.ue,g.ve/1.4)*1.03; return {cx:g.cx,cy:g.cy,w,h:w*1.4,rot:CV.normRot(g.al-Math.PI/2),N:g.N}; };
+CV.rectPts=(cx,cy,w,h,r)=>{ const c=Math.cos(r), s=Math.sin(r); return [[-w/2,-h/2],[w/2,-h/2],[w/2,h/2],[-w/2,h/2]].map(([x,y])=>[cx+x*c-y*s,cy+x*s+y*c]); };
+CV.median=a=>{ const b=a.slice().sort((x,y)=>x-y); return b[Math.floor(b.length/2)]; };
+/* Cartas "blancas" (caras visibles) que marcan las esquinas de la zona */
+CV.findWhites=function(wh,col,gw,gh,k,ox,oy){
+  const n=gw*gh, rc=Math.max(2,Math.round(4*gw/192)), big=new Uint8Array(n), w2=new Uint8Array(n), out=[];
+  for(const pix of CV.components(CV.close(col,gw,gh,1),gw,gh,n*.0022,n)){ const g=CV.geom(pix,gw,1,0,0); let raw=0; for(const p of pix) raw+=col[p]; if(raw/Math.max(1,g.ue*g.ve)>=.42) for(const p of pix) big[p]=1; }      // solo las manchas macizas de color (dorsos); las figuras rojas de una cara están sueltas y dejan huecos
+  const near=CV.morph(big,gw,gh,Math.max(1,Math.round(2*gw/192)),true);
+  for(let i=0;i<n;i++) w2[i]=(wh[i]&&!near[i])?1:0;      // el blanco pegado a un dorso son sus adornos, no una cara
+  const m=CV.close(CV.open(w2,gw,gh,1),gw,gh,rc);        // se rellenan las figuras de la carta
+  for(const pix of CV.components(m,gw,gh,n*.0025,n*.25)){
+    const g=CV.geom(pix,gw,k,ox,oy); if(g.el<1.25||g.el>4.5) continue; out.push(CV.cardWhite(g));
+  }
+  return out.sort((a,b)=>b.w*b.h-a.w*a.h);
+};
+CV.orderCyclic=function(pts){
+  const mx=pts.reduce((s,p)=>s+p.cx,0)/pts.length, my=pts.reduce((s,p)=>s+p.cy,0)/pts.length;
+  return pts.slice().sort((a,b)=>Math.atan2(a.cy-my,a.cx-mx)-Math.atan2(b.cy-my,b.cx-mx));
+};
+CV.convexQuad=function(o){      // o: 4 puntos ordenados cíclicamente
+  let sg=0; for(let i=0;i<4;i++){ const a=o[i], b=o[(i+1)%4], c=o[(i+2)%4], cr=(b.cx-a.cx)*(c.cy-b.cy)-(b.cy-a.cy)*(c.cx-b.cx); const s=Math.sign(cr); if(!s) return false; if(sg&&s!==sg) return false; sg=s; }
+  return true;
+};
+CV.selectCorners=function(list){
+  const top=list.slice(0,7).filter(c=>c.w*c.h>=list[0].w*list[0].h*.5); if(top.length<4) return null;
+  let best=null, bs=Infinity;
+  const n=top.length;
+  for(let a=0;a<n;a++) for(let b=a+1;b<n;b++) for(let c=b+1;c<n;c++) for(let d=c+1;d<n;d++){
+    const sub=[top[a],top[b],top[c],top[d]], areas=sub.map(s=>s.w*s.h), spread=Math.max(...areas)/Math.min(...areas);
+    if(spread>1.8) continue;
+    const o=CV.orderCyclic(sub); if(!CV.convexQuad(o)) continue;
+    const cw=CV.median(sub.map(s=>s.w)); let ok=true; for(let i=0;i<4;i++){ const p=o[i], q=o[(i+1)%4]; if(Math.hypot(p.cx-q.cx,p.cy-q.cy)<cw*1.3) ok=false; }
+    if(!ok) continue;
+    const score=spread-(areas[0]+areas[1]+areas[2]+areas[3])/4e6;   // áreas parecidas y grandes
+    if(score<bs){ bs=score; best=o; }
+  }
+  return best;
+};
+/* Homografía cuadrado unidad -> cuadrilátero (Heckbert) */
+CV.homog=function(q){      // q: 4 puntos {cx,cy} para (0,0),(1,0),(1,1),(0,1)
+  const x0=q[0].cx,y0=q[0].cy,x1=q[1].cx,y1=q[1].cy,x2=q[2].cx,y2=q[2].cy,x3=q[3].cx,y3=q[3].cy;
+  const dx1=x1-x2, dx2=x3-x2, dx3=x0-x1+x2-x3, dy1=y1-y2, dy2=y3-y2, dy3=y0-y1+y2-y3;
+  let a,b,c,d,e,f,g,h;
+  if(Math.abs(dx3)<1e-9&&Math.abs(dy3)<1e-9){ a=x1-x0; b=x3-x0; c=x0; d=y1-y0; e=y3-y0; f=y0; g=0; h=0; }
+  else{ const den=dx1*dy2-dx2*dy1; g=(dx3*dy2-dx2*dy3)/den; h=(dx1*dy3-dx3*dy1)/den; a=x1-x0+g*x1; b=x3-x0+h*x3; c=x0; d=y1-y0+g*y1; e=y3-y0+h*y3; f=y0; }
+  return [a,b,c,d,e,f,g,h,1];
+};
+CV.applyH=(M,u,v)=>{ const w=M[6]*u+M[7]*v+M[8]; return [(M[0]*u+M[1]*v+M[2])/w,(M[3]*u+M[4]*v+M[5])/w]; };
+CV.invert=function(M){
+  const [a,b,c,d,e,f,g,h,i]=M, A=e*i-f*h, B=-(d*i-f*g), C=d*h-e*g, det=a*A+b*B+c*C;
+  return [A/det,-(b*i-c*h)/det,(b*f-c*e)/det,B/det,(a*i-c*g)/det,-(a*f-c*d)/det,C/det,-(a*h-b*g)/det,(a*e-b*d)/det];
+};
+CV.sideScale=l=>{ let s=0; for(let i=0;i<4;i++) s+=Math.hypot(l[i].cx-l[(i+1)%4].cx,l[i].cy-l[(i+1)%4].cy); return s/4||1; };
+CV.signature=function(f,seg,c){      // firma de la carta de referencia: proporción de rojo y de oscuro (no depende del giro)
+  const {gw,gh,k,ox,oy,px}=f, co=Math.cos(c.rot), si=Math.sin(c.rot), R=Math.hypot(c.w,c.h)/2;
+  const gx0=Math.max(0,Math.floor((c.cx-R-ox)/k)), gx1=Math.min(gw-1,Math.ceil((c.cx+R-ox)/k)), gy0=Math.max(0,Math.floor((c.cy-R-oy)/k)), gy1=Math.min(gh-1,Math.ceil((c.cy+R-oy)/k));
+  let n=0, red=0, dark=0;
+  for(let gy=gy0;gy<=gy1;gy++) for(let gx=gx0;gx<=gx1;gx++){
+    const x=ox+(gx+.5)*k-c.cx, y=oy+(gy+.5)*k-c.cy, lx=x*co+y*si, ly=-x*si+y*co;
+    if(Math.abs(lx)>c.w*.42||Math.abs(ly)>c.h*.42) continue;
+    const i=gy*gw+gx, r=px[i*4], g=px[i*4+1], b=px[i*4+2], mx=Math.max(r,g,b), mn=Math.min(r,g,b);
+    n++; if(mx<.38*255) dark++; else if(r>g+50&&r>b+50&&mx>.45*255) red++;
+  }
+  return {red:n?red/n:0,dark:n?dark/n:0};
+};
+CV.polyUV=(b,Hi)=>CV.rectPts(b.cx,b.cy,b.w,b.h,b.rot).map(p=>CV.applyH(Hi,p[0],p[1]));
+/* Motor: esquinas -> zona (u,v) -> seguimiento de cartas boca abajo -> carta objetivo */
+CV.Engine=function(){ this.reset(); };
+CV.Engine.prototype.reset=function(){ Object.assign(this,{lab:null,labT:-1e9,refSig:null,H:null,Hi:null,cardW:0,ok:0,lastOk:-1e9,tracks:[],nid:1,target:null,cards:null,seg:null,whites:[]}); };
+CV.Engine.prototype.corners=function(f,now){
+  const seg=CV.segment(f.px,f.gw,f.gh,f.thr); this.seg=seg;
+  this.whites=CV.findWhites(seg.wh,seg.col,f.gw,f.gh,f.k,f.ox,f.oy);
+  const cs=CV.selectCorners(this.whites); if(!cs){ this.ok=0; return false; }
+  for(const c of cs) c.sig=CV.signature(f,seg,c);
+  const ord=CV.orderCyclic(cs), prev=(this.lab && now-this.labT<2500)?this.lab:null, sc=prev?CV.sideScale(prev):1;
+  let best=null, bc=Infinity;
+  const w1=prev?Math.max(0,1-(now-this.labT)/400):0, cm=this.cards?CV.close(seg.col,f.gw,f.gh,1):null;     // la continuidad pesa menos cuanto más tiempo sin ver las esquinas
+  for(let r=0;r<4;r++){
+    const cand=[0,1,2,3].map(i=>ord[(i+r)%4]); let cost=0;
+    if(prev) for(let i=0;i<4;i++) cost+=w1*Math.hypot(cand[i].cx-prev[i].cx,cand[i].cy-prev[i].cy)/sc;        // continuidad
+    if(cm){ const Hc=CV.homog(cand); let hit=0;       // ¿las cartas guardadas caen sobre dorsos con esta orientación?
+      for(const c of this.cards){ const p=CV.applyH(Hc,c.u,c.v), gx=Math.round((p[0]-f.ox)/f.k-.5), gy=Math.round((p[1]-f.oy)/f.k-.5); if(gx>=0&&gy>=0&&gx<f.gw&&gy<f.gh&&cm[gy*f.gw+gx]) hit++; }
+      cost+=2*(1-hit/this.cards.length); }
+    if(this.refSig) for(let i=0;i<4;i++) cost+=(Math.abs(cand[i].sig.red-this.refSig[i].red)+Math.abs(cand[i].sig.dark-this.refSig[i].dark))/4;   // firma
+    else cost+=(cand[0].cx+cand[0].cy)/1e5;                                                                   // la primera vez, la esquina 0 es la superior izquierda
+    if(cost<bc){ bc=cost; best=cand; }
+  }
+  if(!this.refSig) this.refSig=best.map(c=>c.sig);
+  const a=(prev&&w1>0)?.78:1;
+  this.lab=best.map((c,i)=>prev?{cx:prev[i].cx+(c.cx-prev[i].cx)*a,cy:prev[i].cy+(c.cy-prev[i].cy)*a,w:c.w,h:c.h,rot:c.rot,sig:c.sig}:{cx:c.cx,cy:c.cy,w:c.w,h:c.h,rot:c.rot,sig:c.sig});
+  this.labT=now; this.cardW=CV.median(cs.map(c=>c.w)); this.H=CV.homog(this.lab); this.Hi=CV.invert(this.H); this.ok++; this.lastOk=now;
+  return true;
+};
+CV.Engine.prototype.blobs=function(f){
+  const seg=this.seg||CV.segment(f.px,f.gw,f.gh,f.thr), col=seg.col.slice(), n=f.gw*f.gh, out=[];
+  if(this.lab) for(const c of this.lab){        // se tapa la zona de las 4 cartas de referencia
+    const co=Math.cos(c.rot), si=Math.sin(c.rot), R=Math.hypot(c.w,c.h)/2*1.1;
+    const gx0=Math.max(0,Math.floor((c.cx-R-f.ox)/f.k)), gx1=Math.min(f.gw-1,Math.ceil((c.cx+R-f.ox)/f.k)), gy0=Math.max(0,Math.floor((c.cy-R-f.oy)/f.k)), gy1=Math.min(f.gh-1,Math.ceil((c.cy+R-f.oy)/f.k));
+    for(let gy=gy0;gy<=gy1;gy++) for(let gx=gx0;gx<=gx1;gx++){ const x=f.ox+(gx+.5)*f.k-c.cx, y=f.oy+(gy+.5)*f.k-c.cy, lx=x*co+y*si, ly=-x*si+y*co; if(Math.abs(lx)<=c.w*.6&&Math.abs(ly)<=c.h*.6) col[gy*f.gw+gx]=0; }
+  }
+  const m=CV.close(col,f.gw,f.gh,1);
+  for(const pix of CV.components(m,f.gw,f.gh,n*.0012,n*.12)){
+    const g=CV.geom(pix,f.gw,f.k,f.ox,f.oy); if(g.el<1.25||g.el>4.5) continue;
+    const c=CV.cardColored(g); if(this.cardW && (c.w<this.cardW*.6||c.w>this.cardW*1.5)) continue;
+    let nr=0, nb=0; for(const p of pix){ const t=seg.mc[p]; if(t===1) nr++; else if(t===2) nb++; }
+    c.color=nb>nr?'B':'R'; out.push(c);
+  }
+  return out;
+};
+CV.Engine.prototype.update=function(blobs,now){      // seguimiento de las cartas de la zona
+  if(!this.H) return;
+  const H=this.H, Hi=this.Hi, used=new Set();
+  for(const b of blobs){ const uv=CV.applyH(Hi,b.cx,b.cy); b.u=uv[0]; b.v=uv[1]; }
+  const inside=blobs.filter(b=>b.u>-.12&&b.u<1.12&&b.v>-.12&&b.v<1.12);
+  for(const tr of this.tracks){
+    const p=CV.applyH(H,tr.u,tr.v); let bi=-1, bd=Infinity;
+    inside.forEach((b,i)=>{ if(used.has(i)) return; const d=Math.hypot(b.cx-p[0],b.cy-p[1]); if(d<bd){ bd=d; bi=i; } });
+    if(bi>=0 && bd<.5*inside[bi].w){
+      const b=inside[bi]; used.add(bi); tr.still=(bd/b.w<.12)?tr.still+1:0;
+      tr.u+=(b.u-tr.u)*.5; tr.v+=(b.v-tr.v)*.5; tr.poly=CV.polyUV(b,Hi); tr.seen++; tr.last=now; tr.color=b.color; tr.w=b.w;
+      if(tr.seen>=4 && tr.still>=2) tr.conf=true;
+    }
+  }
+  inside.forEach((b,i)=>{ if(!used.has(i)) this.tracks.push({id:this.nid++,u:b.u,v:b.v,poly:CV.polyUV(b,Hi),first:now,last:now,seen:1,still:0,conf:false,color:b.color,w:b.w}); });
+  this.tracks=this.tracks.filter(t=>t.conf||now-t.last<1500);
+  if(this.target==null){ const c=this.tracks.filter(t=>t.conf).sort((a,b)=>a.first-b.first)[0]; if(c) this.target=c.id; }
+};
+CV.Engine.prototype.freeze=function(){
+  const cs=this.tracks.filter(t=>t.conf);
+  if(cs.length<2 || this.target==null || !cs.some(t=>t.id===this.target)) return false;
+  this.cards=cs.map(t=>({id:t.id,u:t.u,v:t.v,poly:t.poly,color:t.color})); return true;
+};
+CV.Engine.prototype.setTargetAt=function(x,y){      // corrección manual: la carta que está bajo el dedo pasa a ser la objetivo
+  const [u,v]=CV.applyH(this.Hi,x,y); let best=null, bd=Infinity;
+  for(const t of this.tracks){ if(!t.conf) continue; const d=Math.hypot(t.u-u,t.v-v); if(d<bd){ bd=d; best=t; } }
+  if(best){ this.target=best.id; return true; } return false;
+};
+CV.Engine.prototype.proj=function(poly){ return poly.map(p=>CV.applyH(this.H,p[0],p[1])); };
+/*CV-END*/
+if(typeof module!=='undefined') module.exports=CV;
+
+
+const $=id=>document.getElementById(id), wait=ms=>new Promise(r=>setTimeout(r,ms));
+const cam=$('cam'), fx=$('fx'), msgEl=$('msg'), setupEl=$('setup'), ctx=fx.getContext('2d');
+const LS={ get(k,d){ try{ const v=localStorage.getItem(k); return v===null?d:v; }catch(e){ return d; } }, set(k,v){ try{ localStorage.setItem(k,v); }catch(e){} } };
+let W=innerWidth, H=innerHeight, dpr=1;
+function sizeFx(){ W=innerWidth; H=innerHeight; dpr=Math.min(window.devicePixelRatio||1,2); fx.width=Math.round(W*dpr); fx.height=Math.round(H*dpr); }
+sizeFx(); addEventListener('resize',sizeFx);
+const VELS=['rápida','normal','lenta'], SENSN=['estricta','normal','sensible'];
+let vel=parseInt(LS.get('zona_vel','1'),10), sens=parseInt(LS.get('zona_sens','1'),10); if(!(vel>=0&&vel<=2)) vel=1; if(!(sens>=0&&sens<=2)) sens=1;
+let dbgOn=false, state='idle', prevState='idle', stream=null, plan=null, scanT=0, scanLast=0, doneAt=0, lastTick=0, tickN=0, lastBlobs=[], lpT=0, lpFired=false, multi=false;
+const eng=new CV.Engine(), ptrs=new Map();
+const msg=t=>{ msgEl.textContent=t||''; msgEl.style.display=t?'block':'none'; };
+const buzz=p=>{ try{ navigator.vibrate && navigator.vibrate(p); }catch(e){} };
+const ease=p=>p<.5?2*p*p:1-Math.pow(-2*p+2,2)/2;
+
+/* ---------- cámara ---------- */
+async function begin(){
+  if(state!=='idle') return; state='starting'; msg('Abriendo la cámara…');
+  try{ const d=document.documentElement, f=d.requestFullscreen||d.webkitRequestFullscreen; if(f) await Promise.race([Promise.resolve(f.call(d,{navigationUI:'hide'})),wait(1200)]); }catch(e){}
+  try{ navigator.wakeLock && navigator.wakeLock.request('screen').catch(()=>{}); }catch(e){}
+  try{
+    stream=await navigator.mediaDevices.getUserMedia({video:{facingMode:{ideal:'environment'},width:{ideal:1280},height:{ideal:720}},audio:false});
+    cam.srcObject=stream; await cam.play(); msg(''); eng.reset(); state='zone';
+  }catch(e){ msg('No se pudo abrir la cámara ('+((e&&e.name)||e)+'). Comprueba el permiso y toca para reintentar.'); state='idle'; }
+}
+const GWD=192, dcv=document.createElement('canvas'); let dctx=null, dgw=0, dgh=0;
+function frameData(){
+  if(!cam.videoWidth) return null;
+  const vw=cam.videoWidth, vh=cam.videoHeight, gw=GWD, gh=Math.round(GWD*vh/vw);
+  if(!dctx||dgw!==gw||dgh!==gh){ dcv.width=gw; dcv.height=gh; dctx=dcv.getContext('2d',{willReadFrequently:true}); dgw=gw; dgh=gh; }
+  let px; try{ dctx.drawImage(cam,0,0,gw,gh); px=dctx.getImageData(0,0,gw,gh).data; }catch(e){ return null; }
+  const s=Math.max(W/vw,H/vh);
+  return {px,gw,gh,k:s*vw/gw,ox:(W-vw*s)/2,oy:(H-vh*s)/2,thr:CV.SENS[sens]};
+}
+function analyze(now){
+  const f=frameData(); if(!f) return;
+  const ok=eng.corners(f,now);
+  if(state==='zone'){ if(ok && eng.ok>=6) state='dealing'; }
+  else if(state==='dealing' && ok && tickN%2===0){ lastBlobs=eng.blobs(f); eng.update(lastBlobs,now); }
+}
+
+/* ---------- escaneo teatral: descarta cartas hasta que queda la primera que se repartió ---------- */
+function startScan(now){
+  if(state!=='dealing') return;
+  if(!eng.H || !eng.freeze()){ buzz([60,60,60]); return; }
+  const cards=eng.cards.slice(), tid=eng.target, others=cards.filter(c=>c.id!==tid);
+  for(let i=others.length-1;i>0;i--){ const j=(Math.random()*(i+1))|0; [others[i],others[j]]=[others[j],others[i]]; }
+  const base=[.9,1.3,1.9][vel], steps=[]; let i=0, t=0;
+  while(i<others.length){ const size=(others.length-i>6)?2:1; steps.push({ids:others.slice(i,i+size).map(c=>c.id),target:false}); i+=size; }   // de 2 en 2 y al final de 1 en 1
+  steps.push({ids:[tid],target:true});
+  steps.forEach((s,idx)=>{ const fromEnd=steps.length-1-idx; s.dur=base*(s.target?2.4:(fromEnd<=2?1.5:1)); s.start=t; t+=s.dur; s.pct=s.ids.map(()=>8+Math.random()*38); });
+  plan={cards,tid,steps,total:t}; scanT=0; scanLast=now; state='scanning'; buzz(30);
+}
+function resetAll(){ eng.reset(); plan=null; lastBlobs=[]; if(stream) state='zone'; }
+
+/* ---------- dibujo ---------- */
+const poly=(P)=>{ ctx.beginPath(); P.forEach((p,i)=>i?ctx.lineTo(p[0],p[1]):ctx.moveTo(p[0],p[1])); ctx.closePath(); };
+const lerp=(a,b,t)=>[a[0]+(b[0]-a[0])*t,a[1]+(b[1]-a[1])*t];
+function brackets(P){ const l=.28; ctx.strokeStyle='rgba(130,235,255,.95)'; ctx.lineWidth=3; ctx.beginPath();
+  for(let i=0;i<4;i++){ const a=P[i], b=P[(i+1)%4], z=P[(i+3)%4]; ctx.moveTo(a[0]+(z[0]-a[0])*l,a[1]+(z[1]-a[1])*l); ctx.lineTo(a[0],a[1]); ctx.lineTo(a[0]+(b[0]-a[0])*l,a[1]+(b[1]-a[1])*l); } ctx.stroke(); }
+function hud(lines){ ctx.font='600 14px ui-monospace,Menlo,monospace'; ctx.textBaseline='top'; ctx.fillStyle='rgba(150,240,255,.95)'; lines.forEach((t,i)=>ctx.fillText(t,14,Math.max(14,H*.035)+i*20)); }
+function drawZone(valid){
+  ctx.save(); ctx.globalAlpha=valid?1:.35; ctx.setLineDash([10,8]); ctx.strokeStyle='rgba(130,235,255,.8)'; ctx.lineWidth=2;
+  ctx.beginPath(); eng.lab.forEach((p,i)=>i?ctx.lineTo(p.cx,p.cy):ctx.moveTo(p.cx,p.cy)); ctx.closePath(); ctx.stroke(); ctx.setLineDash([]);
+  for(const p of eng.lab) brackets(CV.rectPts(p.cx,p.cy,p.w*1.12,p.h*1.12,p.rot)); ctx.restore();
+}
+function drawScan(now,valid){
+  if(state==='scanning'){ if(valid) scanT+=Math.min(100,now-scanLast)/1000; scanLast=now;
+    if(scanT>=plan.total){ scanT=plan.total; state='done'; doneAt=now; buzz([40,60,40]); } }
+  const st={}; plan.cards.forEach(c=>st[c.id]={k:'alive'});
+  for(const s of plan.steps){ const t=scanT-s.start; if(t<0) continue; const aT=s.dur*.72, p=Math.min(1,t/aT);
+    s.ids.forEach((id,i)=>{
+      if(s.target) st[id]=p<1?{k:'active',p,pct:Math.round(100*ease(p)*.97)}:{k:'match',p:1,pct:100};
+      else if(t<aT) st[id]={k:'active',p,pct:Math.round(s.pct[i]*ease(p))};
+      else st[id]={k:'out',flash:(t-aT)/(s.dur-aT)}; }); }
+  let left=0; for(const id in st) if(st[id].k!=='out') left++;
+  hud(state==='done'?['COINCIDENCIA ENCONTRADA']:['ESCANEANDO LA ZONA','CARTAS RESTANTES: '+left].concat(valid?[]:['REENCUADRA LA ZONA']));
+  for(const c of plan.cards){
+    const P=eng.proj(c.poly), s=st[c.id], cw=Math.hypot(P[1][0]-P[0][0],P[1][1]-P[0][1]), fs=Math.max(10,Math.min(16,cw*.3));
+    ctx.save(); ctx.font='600 '+fs+'px ui-monospace,Menlo,monospace'; ctx.textBaseline='bottom';
+    if(s.k==='alive'){ poly(P); ctx.strokeStyle='rgba(120,230,255,.55)'; ctx.lineWidth=1.5; ctx.stroke(); }
+    else if(s.k==='out'){ poly(P); ctx.fillStyle='rgba(8,8,12,.66)'; ctx.fill(); ctx.strokeStyle='rgba(255,90,90,.55)'; ctx.lineWidth=1.5; ctx.stroke();
+      ctx.beginPath(); let a=lerp(P[0],P[2],.2), b=lerp(P[0],P[2],.8), c2=lerp(P[1],P[3],.2), d=lerp(P[1],P[3],.8); ctx.moveTo(a[0],a[1]); ctx.lineTo(b[0],b[1]); ctx.moveTo(c2[0],c2[1]); ctx.lineTo(d[0],d[1]); ctx.strokeStyle='rgba(255,90,90,.85)'; ctx.lineWidth=2.5; ctx.stroke();
+      if(s.flash<1){ ctx.fillStyle='rgba(255,120,120,'+(1-s.flash)+')'; ctx.fillText('NO COINCIDE',P[0][0],P[0][1]-4); } }
+    else{
+      const good=s.k==='match'; poly(P); ctx.fillStyle=good?'rgba(80,255,150,.14)':'rgba(80,200,255,.14)'; ctx.fill();
+      ctx.shadowColor=good?'rgba(110,255,170,1)':'rgba(120,235,255,1)'; ctx.shadowBlur=good?22:14; ctx.strokeStyle=good?'#7dff9a':'rgba(215,255,255,.95)'; ctx.lineWidth=good?4:3; ctx.stroke(); ctx.shadowBlur=0;
+      if(!good){ const a=lerp(P[0],P[3],s.p), b=lerp(P[1],P[2],s.p); ctx.beginPath(); ctx.moveTo(a[0],a[1]); ctx.lineTo(b[0],b[1]); ctx.strokeStyle='rgba(215,255,255,.95)'; ctx.lineWidth=2; ctx.stroke(); }
+      ctx.fillStyle=good?'#7dff9a':'rgba(150,240,255,.95)'; ctx.fillText(good?'COINCIDENCIA 100%':'ANALIZANDO '+s.pct+'%',P[0][0],P[0][1]-4); }
+    ctx.restore();
+  }
+}
+function drawDebug(){
+  ctx.save(); ctx.lineWidth=1.5;
+  ctx.strokeStyle='rgba(255,255,255,.9)'; for(const w of eng.whites){ poly(CV.rectPts(w.cx,w.cy,w.w,w.h,w.rot)); ctx.stroke(); }
+  ctx.strokeStyle='rgba(255,120,255,.9)'; for(const b of lastBlobs){ poly(CV.rectPts(b.cx,b.cy,b.w,b.h,b.rot)); ctx.stroke(); }
+  ctx.fillStyle='#ff8cff'; ctx.font='12px ui-monospace,Menlo,monospace'; ctx.textBaseline='bottom';
+  ctx.fillText('blancas '+eng.whites.length+' · dorsos '+lastBlobs.length+' · pistas '+eng.tracks.length+' · esquinas '+(eng.H?'sí':'no')+' · '+state,14,H-14); ctx.restore();
+}
+function draw(now){
+  ctx.setTransform(dpr,0,0,dpr,0,0); ctx.clearRect(0,0,W,H);
+  if(state==='idle'||state==='starting'||state==='setup') return;
+  const valid=!!eng.H && now-eng.lastOk<800;
+  if(state==='zone') hud(valid?['ZONA DETECTADA']:['BUSCANDO LAS 4 CARTAS DE REFERENCIA…']);
+  if(state==='dealing') hud(['ZONA FIJADA','CARTAS EN LA ZONA: '+eng.tracks.filter(t=>t.conf).length].concat(valid?[]:['REENCUADRA LA ZONA']));
+  if(eng.H && (valid || state==='scanning' || state==='done')) drawZone(valid);
+  if(state==='dealing'){ ctx.save(); ctx.strokeStyle='rgba(120,230,255,.5)'; ctx.lineWidth=1.5; for(const t of eng.tracks) if(t.conf){ poly(eng.proj(t.poly)); ctx.stroke(); } ctx.restore(); }
+  if((state==='scanning'||state==='done') && plan) drawScan(now,valid);
+  if(dbgOn) drawDebug();
+}
+function loop(now){
+  requestAnimationFrame(loop);
+  if(state==='zone'||state==='dealing'||state==='scanning'||state==='done'){ if(now-lastTick>=(state==='scanning'?70:110)){ lastTick=now; tickN++; analyze(now); } }
+  draw(now);
+}
+requestAnimationFrame(loop);
+
+/* ---------- ajustes ---------- */
+function refreshSetup(){ $('svel').textContent='Velocidad del escaneo: '+VELS[vel]; $('ssens').textContent='Sensibilidad del color: '+SENSN[sens]; $('sdbg').textContent='Ver detección: '+(dbgOn?'sí':'no'); $('sdbg').classList.toggle('sel',dbgOn); }
+function openSetup(){ if(state!=='idle'&&state!=='zone'&&state!=='dealing') return; prevState=state; state='setup'; msg(''); refreshSetup(); setupEl.style.display='block'; }
+function closeSetup(){ setupEl.style.display='none'; state=prevState; if(state==='idle') msg('Toca para iniciar el escáner'); }
+$('svel').onclick=()=>{ vel=(vel+1)%3; LS.set('zona_vel',vel); refreshSetup(); };
+$('ssens').onclick=()=>{ sens=(sens+1)%3; LS.set('zona_sens',sens); refreshSetup(); };
+$('sdbg').onclick=()=>{ dbgOn=!dbgOn; refreshSetup(); };
+$('sreset').onclick=()=>{ eng.reset(); plan=null; lastBlobs=[]; prevState=stream?'zone':'idle'; closeSetup(); };
+$('sclose').onclick=closeSetup;
+
+/* ---------- gestos ---------- */
+document.addEventListener('pointerdown',e=>{
+  ptrs.set(e.pointerId,{x:e.clientX,y:e.clientY,x0:e.clientX,y0:e.clientY,t0:Date.now()});
+  if(ptrs.size>=2){ multi=true; clearTimeout(lpT); }
+  if(ptrs.size===3){ openSetup(); return; }
+  if(ptrs.size===1){ multi=false; lpFired=false;
+    if(state==='dealing') lpT=setTimeout(()=>{ const p=[...ptrs.values()][0]; if(state==='dealing'&&ptrs.size===1&&p&&Math.hypot(p.x-p.x0,p.y-p.y0)<14){ lpFired=true; if(eng.H && eng.setTargetAt(p.x,p.y)) buzz(30); } },700); }
+});
+document.addEventListener('pointermove',e=>{ const p=ptrs.get(e.pointerId); if(!p) return; p.x=e.clientX; p.y=e.clientY; if(Math.hypot(p.x-p.x0,p.y-p.y0)>=14) clearTimeout(lpT); });
+function endPtr(e,cancel){
+  const p=ptrs.get(e.pointerId); ptrs.delete(e.pointerId); clearTimeout(lpT); if(!p) return;
+  if(multi){ if(ptrs.size===0) multi=false; return; }
+  if(cancel) return;
+  const dur=Date.now()-p.t0, mv=Math.hypot(e.clientX-p.x0,e.clientY-p.y0), now=performance.now();
+  if(state==='idle'){ if(mv<24) begin(); }
+  else if(lpFired){ lpFired=false; }
+  else if(state==='dealing'){ if(mv>80) resetAll(); else if(mv<20 && dur<650) startScan(now); }       // un toque: empieza el escaneo
+  else if(state==='scanning'||state==='zone'){ if(mv>80) resetAll(); }
+  else if(state==='done'){ if(now-doneAt>1500 && mv<30) resetAll(); }
+}
+document.addEventListener('pointerup',e=>endPtr(e,false));
+document.addEventListener('pointercancel',e=>endPtr(e,true));
+document.addEventListener('contextmenu',e=>e.preventDefault());
+if('serviceWorker' in navigator){ navigator.serviceWorker.register('sw.js').catch(()=>{}); }
+</script>
+</body>
+</html>
